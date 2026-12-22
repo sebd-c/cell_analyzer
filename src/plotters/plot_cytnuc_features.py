@@ -26,7 +26,10 @@ NON_FEATURE_SUFFIXES = ('_index', '_cx_coords', '_cy_coords')
 
 # morphological features, used in the readable correlation matrix
 MORPHO_FEATURES = ['area', 'area_box', 'radius_ratio', 'aspect',
-                   'eccentricity', 'roundness', 'ii']
+                   'eccentricity', 'roundness', 'ii',
+                   'perimeter', 'solidity', 'convexity', 'protrusions',
+                   'max_defect_depth', 'inscribed_radius', 'inscribed_ratio',
+                   'feret_max', 'feret_min', 'major_axis', 'minor_axis', 'radius_cv']
 
 # feature name markers, used to split plots in subfolders
 INTENSITY_FEATURES = ('mean', 'median', 'max', 'min', 'sum', 'int_density')

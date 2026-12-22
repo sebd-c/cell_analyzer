@@ -12,6 +12,11 @@
 #   - embedding: cls token, mean of the patch tokens inside the cell mask, or both
 #   - test time augmentation (--tta): mean over the 4 flips, so the polarity of the
 #     (aligned) cell doesn't matter
+#   - native mode (--zoom): instead of resizing to --image-size, every crop is zoomed by
+#     the same factor and padded to the patch grid, keeping its shape and relative size
+#     (for crops of different sizes, e.g. make_cell_crops --fit-cell); crops of the same
+#     padded shape are batched together and an attention mask hides the padding
+#     (--attend crop) or every patch with too little cell (--attend cell), see _native_crops
 # Output folder layout is the same as prepare_features (prepared_features.pickle with
 # metadata + emb_XXX columns, selected_features.csv), so run_density_graph, stability,
 # null_models and the interpretation modules can be run on it unchanged.
@@ -33,6 +38,11 @@ from argparse import ArgumentParser
 from src._execution_formatting import enter_to_continue
 from src._execution_formatting import print_progress_message
 from src._execution_formatting import print_execution_parameters
+from src.models.clustering._native_crops import ATTEND_MODES
+from src.models.clustering._native_crops import zoom_and_pad
+from src.models.clustering._native_crops import group_by_shape
+from src.models.clustering._native_crops import get_patch_masks
+from src.models.clustering._native_crops import masked_mean
 
 #################################################################
 # globals
@@ -172,6 +182,53 @@ def embed_tensor(model,
     return torch.cat([cls, masked_mean], dim=1)
 
 
+@torch.no_grad()
+def embed_images_native(model,
+                        images: list,
+                        masks: list,
+                        config: dict,
+                        device: str
+                        ) -> np.ndarray:
+    """
+    Native mode embeddings of a list of [0, 1] crops of any size: each crop is zoomed by
+    config['zoom'] and padded to the patch grid, crops of the same padded shape run
+    together with the attention mask, and flips are averaged if config['tta'].
+    Returns the embeddings in the order of the input list
+    """
+    patch_size = config['patch_size']
+    prepared = [zoom_and_pad(image.astype(np.float32), mask, config['zoom'], patch_size, config['bucket_step'])
+                for image, mask in zip(images, masks)]
+    flips = [(), (3,), (2,), (2, 3)] if config['tta'] else [()]
+    mean = torch.tensor(IMAGENET_MEAN, device=device).view(1, 3, 1, 1)
+    std = torch.tensor(IMAGENET_STD, device=device).view(1, 3, 1, 1)
+
+    output = [None] * len(images)
+    for positions in group_by_shape([crop[0] for crop in prepared]).values():
+        batch = torch.from_numpy(np.stack([prepared[position][0] for position in positions])).permute(0, 3, 1, 2)
+        batch = (batch.to(device) - mean) / std
+        cell = torch.from_numpy(np.stack([prepared[position][1] for position in positions]))[:, None].to(device)
+        crop = torch.from_numpy(np.stack([prepared[position][2] for position in positions]))[:, None].to(device)
+
+        embeddings = []
+        for dims in flips:
+            flipped = torch.flip(batch, dims) if dims else batch
+            flipped_cell = torch.flip(cell, dims) if dims else cell
+            flipped_crop = torch.flip(crop, dims) if dims else crop
+            weights, tokens = get_patch_masks(flipped_cell, flipped_crop, patch_size,
+                                              config['attend'], config['cell_threshold'])
+            hidden = model(pixel_values=flipped, attention_mask=tokens.long()).last_hidden_state
+            cls = hidden[:, 0]
+            pooled = masked_mean(hidden[:, -weights.shape[1]:], weights)
+            embeddings.append(cls if config['pooling'] == 'cls'
+                              else pooled if config['pooling'] == 'mask_mean'
+                              else torch.cat([cls, pooled], dim=1))
+        averaged = torch.stack(embeddings).mean(0).float().cpu().numpy()
+        for row, position in enumerate(positions):
+            output[position] = averaged[row]
+
+    return np.stack(output)
+
+
 def embed_images(model,
                  images: list,
                  masks: list,
@@ -181,6 +238,10 @@ def embed_images(model,
     """
     Embeddings of a list of [0, 1] crops, averaged over flips if config['tta']
     """
+    # native mode: crops keep their shape (one zoom for all cells), see embed_images_native
+    if config.get('zoom'):
+        return embed_images_native(model, images, masks, config, device)
+
     grid = config['image_size'] // config['patch_size']
     flips = [(), (3,), (2,), (2, 3)] if config['tta'] else [()]
     batch = to_tensor(images, config['image_size'], device)
@@ -222,6 +283,10 @@ def embed_crops(crop_folders: list,
                 image_size: int,
                 batch_size: int,
                 norm_by: str,
+                zoom: float | None,
+                attend: str,
+                cell_threshold: float,
+                bucket_step: int,
                 output_folder: str
                 ) -> None:
     """
@@ -241,7 +306,14 @@ def embed_crops(crop_folders: list,
               'image_size': image_size,
               'patch_size': int(getattr(model.config, 'patch_size', 14)),
               'global_scale': get_global_scale(manifest, channel) if intensity == 'global' else 1.0,
+              'zoom': zoom,
+              'attend': attend,
+              'cell_threshold': cell_threshold,
+              'bucket_step': bucket_step,
               'crop_folders': crop_folders}
+    if zoom:
+        print(f'native mode: crops zoomed x{zoom} and kept in their shape (--image-size not used), '
+              f'attention on the {attend}')
 
     chunks = []
     n_batches = int(np.ceil(len(manifest) / batch_size))
@@ -327,6 +399,29 @@ def get_args_dict() -> dict:
                         default='experiment',
                         choices=['experiment', 'image_name', 'none'],
                         help='group inside which embeddings are z-scored')
+    parser.add_argument('--zoom',
+                        dest='zoom',
+                        type=float,
+                        default=None,
+                        help='native mode: zooms every crop by this same factor (e.g. 3) and keeps its shape '
+                             'instead of resizing it to --image-size (for crops of different sizes)')
+    parser.add_argument('--attend',
+                        dest='attend',
+                        default='crop',
+                        choices=ATTEND_MODES,
+                        help='native mode: tokens seen by the attention, the whole crop (only padding '
+                             'masked) or only the patches of the cell')
+    parser.add_argument('--cell-threshold',
+                        dest='cell_threshold',
+                        type=float,
+                        default=0.5,
+                        help='native mode, --attend cell: min fraction of cell pixels for a patch to be attended')
+    parser.add_argument('--bucket-step',
+                        dest='bucket_step',
+                        type=int,
+                        default=1,
+                        help='native mode: crops are padded to a multiple of this many patches, so more '
+                             'crops share a shape and are batched together (more padding, masked)')
     parser.add_argument('-o', '--output-folder',
                         dest='output_folder',
                         required=True,
@@ -352,6 +447,10 @@ def main():
                 image_size=args_dict['image_size'],
                 batch_size=args_dict['batch_size'],
                 norm_by=args_dict['norm_by'],
+                zoom=args_dict['zoom'],
+                attend=args_dict['attend'],
+                cell_threshold=args_dict['cell_threshold'],
+                bucket_step=args_dict['bucket_step'],
                 output_folder=args_dict['output_folder'])
 
 

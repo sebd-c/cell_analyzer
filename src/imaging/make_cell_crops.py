@@ -15,6 +15,11 @@
 # A manifest csv lists every crop with its cell_id, angle, scale and whether the
 # cell touches the image border (truncated cells are a classic artifact cluster)
 # Unlike generate_crops, no nuclei / joined cyto-nuc df are needed
+# With --fit-cell, each crop is instead the cell's own minAreaRect: a rectangle of the
+# minAreaRect's sides (+1 pixel, as the rect is measured between contour pixel centers),
+# centered on it and rotated by its angle (long side vertical), with no margin and no
+# rescaling. Crops then have different sizes and shapes (crop_width / crop_height in
+# the manifest); with --no-align the axis aligned bounding box is used instead
 ##################################################################
 # imports
 import cv2 as cv
@@ -86,6 +91,66 @@ def get_auto_size(contours: list,
     return size + size % 2
 
 
+def get_rect_long_side_angle(contour: np.ndarray) -> float:
+    """
+    Angle (degrees, image convention, same as get_major_axis_angle) of the
+    long side of the contour's minAreaRect
+    """
+    box_points = cv.boxPoints(cv.minAreaRect(contour))
+    first_side = box_points[1] - box_points[0]
+    second_side = box_points[2] - box_points[1]
+    long_side = first_side if np.hypot(*first_side) >= np.hypot(*second_side) else second_side
+
+    return float(np.degrees(np.arctan2(long_side[1], long_side[0])))
+
+
+def get_fit_window(contour: np.ndarray,
+                   align: bool
+                   ) -> tuple:
+    """
+    Window of a single cell for --fit-cell: (center, angle, crop_width, crop_height).
+    Aligned: the minAreaRect, rotated so its long side is vertical (crop_height = long
+    side, crop_width = short side). Not aligned: the axis aligned bounding box.
+    Center is in pixel center coordinates (same as the contour points)
+    """
+    if align:
+        (center_x, center_y), (width, height), _ = cv.minAreaRect(contour)
+        angle = get_rect_long_side_angle(contour) + 90
+        # the rect is measured between contour pixel centers: the drawn cell is 1 pixel larger
+        crop_width = int(np.ceil(min(width, height))) + 1
+        crop_height = int(np.ceil(max(width, height))) + 1
+    else:
+        x, y, crop_width, crop_height = cv.boundingRect(contour)
+        center_x, center_y = x + (crop_width - 1) / 2, y + (crop_height - 1) / 2
+        angle = 0.0
+
+    return (float(center_x), float(center_y)), angle, crop_width, crop_height
+
+
+def crop_cell_rect(image: np.ndarray,
+                   mask: np.ndarray,
+                   center: tuple,
+                   angle: float,
+                   crop_width: int,
+                   crop_height: int
+                   ) -> tuple:
+    """
+    Rotates around the center (pixel center coordinates) and cuts the
+    crop_width x crop_height window centered on it (no rescaling), returning the
+    window of the image and of the mask
+    """
+    matrix = cv.getRotationMatrix2D(center, angle, 1.0)
+    # the center of an n pixel window is at (n - 1) / 2 in pixel center coordinates
+    matrix[0, 2] += (crop_width - 1) / 2 - center[0]
+    matrix[1, 2] += (crop_height - 1) / 2 - center[1]
+    window = cv.warpAffine(image, matrix, (crop_width, crop_height), flags=cv.INTER_LINEAR,
+                           borderMode=cv.BORDER_CONSTANT, borderValue=0)
+    window_mask = cv.warpAffine(mask, matrix, (crop_width, crop_height), flags=cv.INTER_NEAREST,
+                                borderMode=cv.BORDER_CONSTANT, borderValue=0)
+
+    return window, window_mask
+
+
 #################################################################
 # cropping
 def crop_cell(image: np.ndarray,
@@ -118,7 +183,8 @@ def make_cell_crops(df_path: str,
                     experiment: str,
                     size: int | None,
                     align: bool,
-                    output_folder: str
+                    output_folder: str,
+                    fit_cell: bool = False
                     ) -> None:
     """
     Cuts the crops of all cells of a df, saving them and the manifest
@@ -131,6 +197,8 @@ def make_cell_crops(df_path: str,
     contours = [get_contour(row) for _, row in df.iterrows()]
     size = size or get_auto_size(contours, align)
     print(f'{len(df)} cells, window size {size} px')
+    if fit_cell:
+        print('--fit-cell: each crop is its own cell minAreaRect instead')
 
     rows = []
     image_names = df['image_name'].unique()
@@ -165,8 +233,19 @@ def make_cell_crops(df_path: str,
             x, y, w, h = cv.boundingRect(contour)
             extent = max(width, height) if align else max(w, h)
 
-            cyto_crop, mask_crop, scale = crop_cell(cyto_image, mask, center, angle, size, extent)
-            bf_crop, _, _ = crop_cell(bf_image, mask, center, angle, size, extent)
+            # fit mode: window of the cell's own minAreaRect (window_size = its long side)
+            if fit_cell:
+                center, angle, crop_width, crop_height = get_fit_window(contour, align)
+                size = max(crop_width, crop_height)
+
+            # fit mode: the minAreaRect window itself, no rescaling
+            if fit_cell:
+                cyto_crop, mask_crop = crop_cell_rect(cyto_image, mask, center, angle, crop_width, crop_height)
+                bf_crop, _ = crop_cell_rect(bf_image, mask, center, angle, crop_width, crop_height)
+                scale = 1.0
+            else:
+                cyto_crop, mask_crop, scale = crop_cell(cyto_image, mask, center, angle, size, extent)
+                bf_crop, _, _ = crop_cell(bf_image, mask, center, angle, size, extent)
             cyto_crop[mask_crop == 0] = 0
             bf_crop[mask_crop == 0] = 0
 
@@ -182,6 +261,9 @@ def make_cell_crops(df_path: str,
                          'crop_name': crop_name,
                          'crop_folder': output_folder,
                          'window_size': size,
+                         'crop_mode': 'fit_cell' if fit_cell else 'fixed',
+                         'crop_width': int(cyto_crop.shape[1]),
+                         'crop_height': int(cyto_crop.shape[0]),
                          'angle': round(angle, 2),
                          'scale': round(scale, 4),
                          'area': float(cv.contourArea(contour)),
@@ -232,6 +314,11 @@ def get_args_dict() -> dict:
                         dest='no_align',
                         action='store_true',
                         help='keeps the original orientation of the cells')
+    parser.add_argument('--fit-cell',
+                        dest='fit_cell',
+                        action='store_true',
+                        help='crops each cell by its own minAreaRect (rotated so the long side is vertical, '
+                             'no margin, no rescaling) instead of one fixed window')
     parser.add_argument('-o', '--output-folder',
                         dest='output_folder',
                         required=True,
@@ -254,7 +341,8 @@ def main():
                     experiment=args_dict['experiment'],
                     size=args_dict['size'],
                     align=not args_dict['no_align'],
-                    output_folder=args_dict['output_folder'])
+                    output_folder=args_dict['output_folder'],
+                    fit_cell=args_dict['fit_cell'])
 
 
 ######################################################################

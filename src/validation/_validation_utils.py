@@ -30,7 +30,10 @@ LOCAL_LEVELS = 32
 TEXTURE_KEYS = ('_lbp_', '_glcm_', '_local_', '_spot_')
 INTENSITY_SUFFIXES = ('_mean', '_median', '_max', '_min', '_sum', '_int_density')
 MORPHO_FEATURES = ('area', 'area_box', 'radius_ratio', 'aspect',
-                   'eccentricity', 'roundness', 'ii')
+                   'eccentricity', 'roundness', 'ii',
+                   'perimeter', 'solidity', 'convexity', 'protrusions',
+                   'max_defect_depth', 'inscribed_radius', 'inscribed_ratio',
+                   'feret_max', 'feret_min', 'major_axis', 'minor_axis', 'radius_cv')
 CHANNELS = ('grayscale', 'red', 'green', 'blue')
 COMPARTMENTS = ('cyto', 'nuc')
 
